@@ -18,7 +18,7 @@ bot/
 ├── dashboard.py         # server locale con dashboard web (http://localhost:8050)
 ├── dashboard_static/    # frontend della dashboard (index.html)
 ├── analizza_segnali.py  # analisi win rate per fascia di score (da usare dopo il paper trading)
-├── executor.py         # swap via Jupiter, firma con solders
+├── executor.py         # swap via Jupiter (lite-api /swap/v1), firma con solders
 ├── risk_manager.py     # position sizing, SL/TP, circuit breaker
 ├── control.py           # comandi manuali: start / pausa / stop
 ├── telegram_bot.py       # notifiche + comandi PARTI/PAUSA/STOP via Telegram
@@ -46,6 +46,24 @@ breaker giornaliero e il floor di sicurezza vengono ancorati automaticamente
 al saldo SOL reale trovato nel wallet — non a un valore fisso in `config.py`.
 Tutte le altre protezioni restano attive (vedi sezione sotto). Per tornare a
 una simulazione senza rischio: `BOT_MODE=paper` nel `.env`.
+
+## Simulazione realistica (BOT_MODE=paper)
+In paper nessuna transazione parte e nessun wallet viene caricato, ma ogni swap
+simulato paga quello che pagherebbe uno swap vero (parametri in `config.PaperConfig`):
+- **latenza** (1,5 s) e **nuova quote** al momento dell'esecuzione: si usa il prezzo
+  dopo l'attesa, non quello visto in analisi;
+- **slippage**: se il prezzo si è mosso oltre `slippage_bps` la transazione **fallisce**,
+  come su Jupiter;
+- **costo extra 1%** per lato (sandwich/MEV, deriva della rotta);
+- **5% di transazioni fallite** a caso (congestione, bundle non incluso);
+- **fee in SOL**: fee base + tip Jito (o priority fee), anche sulle transazioni fallite
+  che non passano da Jito;
+- **affitto del conto token** (~0,002 SOL) al primo acquisto di ogni token.
+
+Il PnL in paper è calcolato sui **SOL realmente spesi e ricevuti**, fee incluse, e il
+prezzo d'ingresso è quello effettivo dello swap. File: `paper_trades.jsonl` (ogni swap,
+riuscito o fallito), `trade_chiusi.jsonl`, `costi_paper.jsonl` (fee delle transazioni fallite).
+Test: `pytest tests/`.
 
 ## Controllo manuale: start / pausa / stop
 ```bash
