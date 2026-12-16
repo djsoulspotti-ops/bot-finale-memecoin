@@ -212,15 +212,28 @@ class MemecoinBot:
             log.error("Acquisto %s fallito: %s", c.symbol, res.errore)
             if CONFIG.mode == "live":
                 await self.telegram.invia(f"⚠️ Acquisto <b>{c.symbol}</b> fallito: {res.errore}")
+            elif res.costo_sol > 0:
+                self.risk.registra_costo_eur(res.costo_sol * self.prezzo_sol_eur, f"acquisto fallito {c.symbol}")
             return
 
         qty = int(res.output_amount)
+        prezzo_entrata = c.price_usd
+        sol_investiti = sol_amount
+        if CONFIG.mode != "live" and qty > 0:
+            # Paper realistico: il costo include fee e affitto del conto token,
+            # e il prezzo d'ingresso è quello EFFETTIVO dello swap (slippage,
+            # latenza, MEV), non il prezzo di DexScreener visto in analisi.
+            sol_investiti = sol_amount + res.costo_sol
+            prezzo_entrata = await self._prezzo_effettivo_usd(c.price_usd, sol_amount, qty)
+            log.info("[PAPER] %s: prezzo DexScreener $%.10f, prezzo effettivo $%.10f (%+.1f%%), costi %.6f SOL",
+                     c.symbol, c.price_usd, prezzo_entrata,
+                     (prezzo_entrata / c.price_usd - 1) * 100 if c.price_usd else 0.0, res.costo_sol)
         self.risk.apri(Posizione(
             mint=c.mint, symbol=c.symbol,
-            prezzo_entrata=c.price_usd,
+            prezzo_entrata=prezzo_entrata,
             quantita_raw=qty,
             quantita_iniziale_raw=qty,
-            sol_investiti=sol_amount,
+            sol_investiti=sol_investiti,
             claude_score=claude_score,
             sentiment_score=sentiment_score,
             momentum_score=momentum_score,
@@ -281,6 +294,8 @@ class MemecoinBot:
         if venduto_raw <= 0:
             if not res.ok:
                 log.error("Vendita %s fallita: %s — riprovo al prossimo ciclo", pos.symbol, res.errore)
+            if CONFIG.mode != "live" and res.costo_sol > 0:
+                self.risk.registra_costo_eur(res.costo_sol * self.prezzo_sol_eur, f"vendita fallita {pos.symbol}")
             return
 
         frazione_reale = min(1.0, venduto_raw / max(residuo_prima, 1))
@@ -297,6 +312,12 @@ class MemecoinBot:
         sol_investiti_venduto = pos.sol_investiti * venduto_raw / max(pos.quantita_iniziale_raw, 1)
         valore_venduto_eur = sol_investiti_venduto * self.prezzo_sol_eur
         pnl_eur = valore_venduto_eur * pnl_pct
+        if CONFIG.mode != "live":
+            # Paper realistico: PnL = SOL incassati − fee − costo d'acquisto
+            # (fee d'ingresso incluse) della parte venduta. Niente prezzi teorici.
+            sol_netti = res.output_amount / LAMPORTS_PER_SOL - res.costo_sol
+            pnl_eur = (sol_netti - sol_investiti_venduto) * self.prezzo_sol_eur
+            pnl_pct = pnl_eur / valore_venduto_eur if valore_venduto_eur > 0 else 0.0
         motivo = "stop_loss" if urgente else ("ladder" if pos.tiers_eseguiti else "trailing_o_time")
         breaker_scattato = self.risk.chiudi(mint, pnl_eur, frazione_reale, motivo=motivo)
 
@@ -356,6 +377,26 @@ class MemecoinBot:
                     f"Bot in pausa automatica — nessun nuovo ingresso.\n"
                     f"Manda PARTI quando hai verificato la situazione."
                 )
+
+    async def _prezzo_effettivo_usd(self, prezzo_dex_usd: float, sol_spesi: float, qty_raw: int) -> float:
+        """Prezzo pagato per token intero, in USD, ricavato dallo swap simulato.
+        Jupiter dà le quantità in unità raw (10^-decimali) e i decimali del token
+        non sono noti senza RPC: li ricavo dall'ordine di grandezza rispetto al
+        prezzo di DexScreener (decimali interi, lo scarto di prezzo è di pochi %).
+        In caso di dubbio ritorna il prezzo di DexScreener."""
+        import math
+        fx = await self._cambio_usd_eur()          # EUR per 1 USD
+        if prezzo_dex_usd <= 0 or qty_raw <= 0 or fx <= 0 or self.prezzo_sol_eur <= 0:
+            return prezzo_dex_usd
+        usd_spesi = sol_spesi * self.prezzo_sol_eur / fx
+        prezzo_raw = usd_spesi / qty_raw
+        decimali = round(math.log10(prezzo_dex_usd / prezzo_raw))
+        effettivo = prezzo_raw * 10 ** decimali
+        if not 0.5 <= effettivo / prezzo_dex_usd <= 2.0:
+            log.warning("Prezzo effettivo poco plausibile (%.3g vs %.3g), uso DexScreener",
+                        effettivo, prezzo_dex_usd)
+            return prezzo_dex_usd
+        return effettivo
 
     async def _prezzo_corrente(self, mint: str) -> float | None:
         url = f"{CONFIG.api.dexscreener_url}/tokens/v1/solana/{mint}"

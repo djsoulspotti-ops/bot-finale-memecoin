@@ -9,6 +9,9 @@ Flusso di uno swap:
 
 In modalità "paper" nessuna transazione viene inviata: il trade è simulato
 e registrato su file per validare la strategia senza rischiare capitale.
+La simulazione è REALISTICA (vedi config.PaperConfig e _esegui_paper):
+latenza con nuova quote, slippage che può far fallire la transazione,
+costo extra MEV, fallimenti casuali, fee in SOL e affitto del conto token.
 
 Garanzie anti-perdita-di-tracciamento (in modalità live):
   - Prima di comprare, verifica il saldo SOL REALE del wallet (non il file di
@@ -26,6 +29,7 @@ import asyncio
 import base64
 import json
 import logging
+import random
 import time
 from dataclasses import dataclass
 
@@ -58,6 +62,10 @@ class SwapResult:
     # Usato dal chiamante per aggiornare la posizione SOLO in base a ciò che è
     # davvero uscito dal wallet, mai in base a ciò che era stato richiesto.
     unita_vendute_raw: int = 0
+    # Costi in SOL fuori dall'importo scambiato (fee di rete, priority/tip,
+    # affitto del conto token). Solo paper: in live sono già nei saldi reali.
+    # Valorizzato anche sulle transazioni fallite, che le fee le pagano.
+    costo_sol: float = 0.0
 
 
 class JupiterExecutor:
@@ -70,6 +78,10 @@ class JupiterExecutor:
                 raise RuntimeError("Modalità live ma WALLET_PRIVATE_KEY mancante in .env")
             self.keypair = Keypair.from_base58_string(CONFIG.api.wallet_private_key)
             log.info("Wallet caricato: %s", self.keypair.pubkey())
+        p = CONFIG.paper
+        self._rng = random.Random(p.seed)
+        # mint per cui il conto token simulato esiste già (l'affitto si paga una volta)
+        self._ata_pagati: set[str] = set()
 
     # ---------------- SALDO REALE (backstop indipendente dalla contabilità interna) ----------------
 
@@ -161,7 +173,7 @@ class JupiterExecutor:
         r = CONFIG.risk
         n = max(1, r.tranches_per_vendita)
         tranche_qty = token_amount_raw // n
-        venduto_raw, ricavato = 0, 0.0
+        venduto_raw, ricavato, costi = 0, 0.0, 0.0
         ultima_firma = None
         ultimo_errore = None
 
@@ -181,6 +193,7 @@ class JupiterExecutor:
                 log.warning("⏰ Timeout calm su tranche %d/%d → vendo comunque", i + 1, n)
 
             res = await self.vendi(token_mint, qty)
+            costi += res.costo_sol
             if not res.ok:
                 ultimo_errore = res.errore
                 log.error("Tranche %d/%d fallita: %s", i + 1, n, res.errore)
@@ -198,6 +211,7 @@ class JupiterExecutor:
             simulato=self.paper_mode,
             unita_vendute_raw=venduto_raw,
             errore=None if venduto_raw >= token_amount_raw else (ultimo_errore or "vendita parziale"),
+            costo_sol=costi,
         )
 
     # ---------------- CORE ----------------
@@ -207,12 +221,7 @@ class JupiterExecutor:
         out_amount_stimato = float(quote.get("outAmount", 0))
 
         if self.paper_mode:
-            log.info("[PAPER] Swap simulato: in=%s out=%s", input_amount, out_amount_stimato)
-            self._log_paper_trade(quote)
-            return SwapResult(
-                ok=True, firma_tx="PAPER-" + str(int(time.time())),
-                input_amount=input_amount, output_amount=out_amount_stimato, simulato=True,
-            )
+            return await self._esegui_paper(quote, input_amount, mint_atteso, is_buy)
 
         # --- LIVE: costruisci, firma, invia, ATTENDI CONFERMA e leggi l'esito reale ---
         prio_fee = (
@@ -395,7 +404,73 @@ class JupiterExecutor:
             log.error("Errore invio RPC: %s", e)
             return False
 
+    # ---------------- SIMULAZIONE REALISTICA (solo paper) ----------------
+
+    def _fee_rete_sol(self) -> float:
+        """Fee di una transazione: fee base + tip Jito (se usato) oppure priority
+        fee = microlamports per compute unit × compute unit stimate."""
+        p, r = CONFIG.paper, CONFIG.risk
+        if r.usa_jito:
+            extra = CONFIG.api.jito_tip_lamports
+        else:
+            extra = r.priority_fee_microlamports * p.compute_units_stimate // 1_000_000
+        return (p.fee_base_lamports + extra) / LAMPORTS_PER_SOL
+
+    async def _esegui_paper(self, quote: dict, input_amount: float,
+                            mint_atteso: str | None, is_buy: bool) -> SwapResult:
+        """Swap simulato con i costi e i rischi di uno swap reale (vedi PaperConfig).
+        Acquisto: output_amount = token ricevuti (unità raw).
+        Vendita:  output_amount = lamports ricevuti (lordi).
+        Le fee in SOL (anche delle transazioni fallite) stanno in costo_sol."""
+        p = CONFIG.paper
+        fee_sol = self._fee_rete_sol()
+        # Un bundle Jito non incluso non paga nulla; una tx normale fallita paga la fee
+        fee_se_fallisce = 0.0 if CONFIG.risk.usa_jito else fee_sol
+        out_iniziale = float(quote.get("outAmount", 0))
+        out_minimo = float(quote.get("otherAmountThreshold") or 0)
+
+        await asyncio.sleep(p.latenza_s)
+
+        def fallita(motivo: str, extra: dict | None = None) -> SwapResult:
+            self._log_paper_trade(quote, is_buy, ok=False, motivo=motivo,
+                                  fee_sol=fee_se_fallisce, **(extra or {}))
+            log.info("[PAPER] Swap FALLITO (%s)", motivo)
+            return SwapResult(ok=False, errore=f"[PAPER] {motivo}", simulato=True,
+                              costo_sol=fee_se_fallisce)
+
+        if self._rng.random() < p.prob_fallimento:
+            return fallita("transazione non confermata (fallimento casuale simulato)")
+
+        # Prezzo al momento dell'atterraggio: nuova quote sullo stesso input
+        q2 = await self.quote(quote["inputMint"], quote["outputMint"], int(quote["inAmount"]))
+        if not q2:
+            return fallita("nessuna rotta al momento dell'esecuzione")
+        out_eff = float(q2.get("outAmount", 0)) * (1 - p.costo_extra_bps / 10_000)
+        if out_minimo > 0 and out_eff < out_minimo:
+            return fallita("slippage oltre la soglia", {"out_iniziale": out_iniziale, "out_eff": out_eff})
+
+        costo_sol = fee_sol
+        if is_buy:
+            if mint_atteso and mint_atteso not in self._ata_pagati:
+                costo_sol += p.rent_ata_sol
+                self._ata_pagati.add(mint_atteso)
+            output = out_eff
+        else:
+            output = out_eff            # lamports lordi: le fee sono in costo_sol
+
+        self._log_paper_trade(q2, is_buy, ok=True, motivo="", fee_sol=costo_sol,
+                              out_iniziale=out_iniziale, out_eff=out_eff)
+        log.info("[PAPER] Swap %s: quote %.0f → eseguito %.0f (%.2f%%), costi %.6f SOL",
+                 "acquisto" if is_buy else "vendita", out_iniziale, out_eff,
+                 (out_eff / out_iniziale - 1) * 100 if out_iniziale else 0.0, costo_sol)
+        return SwapResult(ok=True, firma_tx="PAPER-" + str(int(time.time() * 1000)),
+                          input_amount=input_amount, output_amount=output, simulato=True,
+                          costo_sol=costo_sol)
+
     @staticmethod
-    def _log_paper_trade(quote: dict):
+    def _log_paper_trade(quote: dict, is_buy: bool, ok: bool, motivo: str,
+                         fee_sol: float, **extra):
         with open("paper_trades.jsonl", "a") as f:
-            f.write(json.dumps({"ts": time.time(), "quote": quote}) + "\n")
+            f.write(json.dumps({"ts": time.time(), "lato": "buy" if is_buy else "sell",
+                                "ok": ok, "motivo": motivo, "fee_sol": fee_sol,
+                                **extra, "quote": quote}) + "\n")

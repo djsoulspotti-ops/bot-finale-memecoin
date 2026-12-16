@@ -220,6 +220,26 @@ class RiskManager:
         self._salva_stato()
         return breaker_scattato
 
+    def registra_costo_eur(self, costo_eur: float, motivo: str) -> bool:
+        """Solo paper: costi senza posizione (fee di transazioni fallite).
+        Scalano capitale e PnL giornaliero come una perdita; ritorna True se
+        fanno scattare il circuit breaker."""
+        if costo_eur <= 0:
+            return False
+        self.capitale_eur -= costo_eur
+        self.pnl_giornaliero_eur -= costo_eur
+        with open("costi_paper.jsonl", "a") as f:
+            f.write(json.dumps({"ts": time.time(), "costo_eur": round(costo_eur, 4),
+                                "motivo": motivo}) + "\n")
+        soglia = -self.capitale_iniziale_eur_effettivo * self.r.max_perdita_giornaliera_pct
+        scattato = False
+        if self.pnl_giornaliero_eur <= soglia and self.in_pausa_fino != float("inf"):
+            self.in_pausa_fino = time.time() + 24 * 3600
+            scattato = True
+            log.warning("🚨 CIRCUIT BREAKER: perdita giornaliera %.2f EUR → pausa 24h", self.pnl_giornaliero_eur)
+        self._salva_stato()
+        return scattato
+
     # ---------- PERSISTENZA ----------
 
     def _reset_giornaliero(self):

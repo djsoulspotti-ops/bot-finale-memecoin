@@ -36,8 +36,8 @@ class APIConfig:
     jito_tip_lamports: int = 100_000  # tip ai validator Jito, oltre alla priority fee
 
     # Endpoint pubblici
-    jupiter_quote_url: str = "https://quote-api.jup.ag/v6/quote"
-    jupiter_swap_url: str = "https://quote-api.jup.ag/v6/swap"
+    jupiter_quote_url: str = "https://lite-api.jup.ag/swap/v1/quote"
+    jupiter_swap_url: str = "https://lite-api.jup.ag/swap/v1/swap"
     dexscreener_url: str = "https://api.dexscreener.com"
     rugcheck_url: str = "https://api.rugcheck.xyz/v1"
 
@@ -154,10 +154,43 @@ class FilterConfig:
 
 
 @dataclass
+class PaperConfig:
+    """
+    Modello di esecuzione della SIMULAZIONE (BOT_MODE=paper), per avvicinarla
+    al trading reale su Solana. Non tocca la modalità live.
+
+    Ogni swap simulato:
+      1. attende `latenza_s` (tempo tra decisione e conferma on-chain) e
+         RICHIEDE UNA NUOVA QUOTE: il prezzo usato è quello dopo l'attesa;
+      2. se la nuova quote, meno il costo extra, scende sotto la soglia di
+         slippage della quote iniziale (otherAmountThreshold), la transazione
+         FALLISCE, come farebbe Jupiter on-chain;
+      3. applica `costo_extra_bps` (sandwich/MEV e deriva della rotta:
+         su memecoin con slippage al 3% i bot estraggono spesso 0,5–2%);
+      4. con probabilità `prob_fallimento` la transazione fallisce comunque
+         (congestione, blockhash scaduto, bundle Jito non incluso);
+      5. paga le fee in SOL: fee base + priority fee (o tip Jito), anche
+         sulle transazioni fallite se non passano da Jito;
+      6. al primo acquisto di un token paga l'affitto del conto token (ATA),
+         che non viene restituito se il conto non si chiude.
+    Il PnL viene poi calcolato sui SOL realmente spesi e ricevuti, non sulla
+    variazione del prezzo di DexScreener.
+    """
+    latenza_s: float = 1.5
+    costo_extra_bps: int = 100
+    prob_fallimento: float = 0.05
+    fee_base_lamports: int = 5_000
+    compute_units_stimate: int = 200_000
+    rent_ata_sol: float = 0.00203928
+    seed: int | None = None          # None = casuale; un numero = esiti riproducibili
+
+
+@dataclass
 class BotConfig:
     api: APIConfig = field(default_factory=APIConfig)
     risk: RiskConfig = field(default_factory=RiskConfig)
     filters: FilterConfig = field(default_factory=FilterConfig)
+    paper: PaperConfig = field(default_factory=PaperConfig)
 
     # Modalità: "paper" = simulazione senza soldi veri, "live" = trading reale.
     # Default LIVE per scelta esplicita dell'utente: il bot opera con soldi
